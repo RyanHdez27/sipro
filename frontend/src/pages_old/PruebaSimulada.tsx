@@ -1,9 +1,10 @@
 "use client";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { Card, CardContent } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { Progress } from "../components/ui/progress";
+import { useExamNavigationLock } from "../hooks/useExamNavigationLock";
 import {
   Clock,
   ChevronRight,
@@ -11,7 +12,10 @@ import {
   Brain,
   Flag,
   AlertCircle,
-  CheckCircle2
+  LogOut,
+  Maximize2,
+  ShieldCheck,
+  XCircle,
 } from "lucide-react";
 
 // ─── Definición de preguntas (12 preguntas, 2 por área) ───────────────────────
@@ -402,7 +406,7 @@ const preguntas = [
     ],
     respuestaCorrecta: "B",
     explicacion:
-    
+      "La cantidad de harina es proporcional al número de personas. Para 4 personas se necesitan 250 gramos, entonces para 10 personas se necesitan (250 gramos / 4 personas) × 10 personas = 625 gramos.",
   },
   // ─ Inglés ─
   {
@@ -592,15 +596,158 @@ export function PruebaSimulada() {
   const [respuestas, setRespuestas] = useState<Record<number, string>>({});
   const [tiempoRestante, setTiempoRestante] = useState(TIEMPO_TOTAL);
   const [tiempoAgotado, setTiempoAgotado] = useState(false);
+  const [hasExamStarted, setHasExamStarted] = useState(false);
+  const [isExamActive, setIsExamActive] = useState(false);
+  const [isSubmittingOrFinishing, setIsSubmittingOrFinishing] = useState(false);
   const [confirmFinish, setConfirmFinish] = useState(false);
+  const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [fullscreenError, setFullscreenError] = useState("");
+  const [cancelledByFullscreen, setCancelledByFullscreen] = useState(false);
+  const pendingNavigationAction = useRef<(() => void) | null>(null);
+  // Estas refs permiten que los listeners globales lean el estado más reciente sin recrearse.
+  const isExamActiveRef = useRef(isExamActive);
+  const isSubmittingOrFinishingRef = useRef(isSubmittingOrFinishing);
+  const isLeavingFullscreenIntentionally = useRef(false);
 
   const pregunta = preguntas[preguntaActual];
   const progreso = ((preguntaActual + 1) / preguntas.length) * 100;
   const respondidas = Object.keys(respuestas).length;
+  const restantes = preguntas.length - respondidas;
+  const consejoRapido =
+    tiempoRestante < 1800
+      ? "Queda poco tiempo: prioriza responder todas y vuelve luego a las más difíciles."
+      : respondidas < preguntas.length / 2
+      ? "Mantén el ritmo y marca una respuesta antes de pasar a la siguiente pregunta."
+      : "Vas bien: revisa con calma las preguntas pendientes y confirma tus respuestas.";
+
+  useEffect(() => {
+    isExamActiveRef.current = isExamActive;
+  }, [isExamActive]);
+
+  useEffect(() => {
+    isSubmittingOrFinishingRef.current = isSubmittingOrFinishing;
+  }, [isSubmittingOrFinishing]);
+
+  const salirDePantallaCompleta = useCallback(async () => {
+    if (typeof document === "undefined" || !document.fullscreenElement) return;
+
+    // Se marca la salida como intencional para no anular el intento al finalizar o abandonar.
+    isLeavingFullscreenIntentionally.current = true;
+    try {
+      await document.exitFullscreen();
+    } catch {
+      // Si el navegador ya salió de pantalla completa, continuamos con el flujo.
+    } finally {
+      window.setTimeout(() => {
+        isLeavingFullscreenIntentionally.current = false;
+      }, 300);
+    }
+  }, []);
+
+  const anularPorSalidaDePantalla = useCallback(() => {
+    if (!isExamActiveRef.current || isSubmittingOrFinishingRef.current) return;
+
+    // Si el estudiante rompe el modo seguro, el intento se invalida y se reinicia el estado local.
+    setIsSubmittingOrFinishing(true);
+    setIsExamActive(false);
+    setHasExamStarted(false);
+    setConfirmFinish(false);
+    setShowExitConfirm(false);
+    setCancelledByFullscreen(true);
+    setRespuestas({});
+    setPreguntaActual(0);
+    setTiempoRestante(TIEMPO_TOTAL);
+    setTiempoAgotado(false);
+    pendingNavigationAction.current = null;
+  }, []);
+
+  const iniciarPruebaEnPantallaCompleta = useCallback(async () => {
+    setFullscreenError("");
+
+    if (typeof document === "undefined" || !document.documentElement.requestFullscreen) {
+      setFullscreenError("Tu navegador no permite activar pantalla completa para esta prueba.");
+      return;
+    }
+
+    try {
+      await document.documentElement.requestFullscreen();
+      setHasExamStarted(true);
+      setIsExamActive(true);
+      setIsSubmittingOrFinishing(false);
+      setCancelledByFullscreen(false);
+    } catch {
+      setFullscreenError("Debes permitir pantalla completa para iniciar la prueba.");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hasExamStarted) return;
+
+    const handleFullscreenChange = () => {
+      if (
+        isExamActiveRef.current &&
+        !isSubmittingOrFinishingRef.current &&
+        !isLeavingFullscreenIntentionally.current &&
+        !document.fullscreenElement
+      ) {
+        anularPorSalidaDePantalla();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === "hidden" &&
+        isExamActiveRef.current &&
+        !isSubmittingOrFinishingRef.current
+      ) {
+        anularPorSalidaDePantalla();
+      }
+    };
+
+    const handleWindowBlur = () => {
+      if (isExamActiveRef.current && !isSubmittingOrFinishingRef.current) {
+        anularPorSalidaDePantalla();
+      }
+    };
+
+    // Se vigilan eventos globales para detectar salida de pantalla completa o cambio de ventana.
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("blur", handleWindowBlur);
+
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [anularPorSalidaDePantalla, hasExamStarted]);
+
+  const lockExamNavigation = useCallback(() => {
+    if (!isExamActive || isSubmittingOrFinishing) {
+      return;
+    }
+
+    // Cualquier intento de navegación se desvía al modal de abandono controlado.
+    pendingNavigationAction.current = () => router.push("/dashboard");
+    setConfirmFinish(false);
+    setShowExitConfirm(true);
+  }, [isExamActive, isSubmittingOrFinishing, router]);
+
+  useExamNavigationLock({
+    enabled: isExamActive && !isSubmittingOrFinishing,
+    onAttemptNavigateAway: lockExamNavigation,
+  });
 
   // ─── Finalizar y guardar en localStorage ────────────────────────────────────
   const finalizarPrueba = useCallback(
     (respuestasFinales: Record<number, string>) => {
+      setIsSubmittingOrFinishing(true);
+      setIsExamActive(false);
+      setHasExamStarted(false);
+      setConfirmFinish(false);
+      setShowExitConfirm(false);
+      salirDePantallaCompleta();
+
       // Calcular puntaje por competencia
       const competencias = [
         "Matemáticas",
@@ -640,7 +787,7 @@ export function PruebaSimulada() {
               pregunta: p.pregunta,
               tuRespuesta: respuestasFinales[p.id] ?? "Sin responder",
               respuestaCorrecta: p.respuestaCorrecta,
-              explicacion: p.explicacion,
+              explicacion: p.explicacion ?? "No hay explicación disponible para esta pregunta.",
             });
           }
         }
@@ -677,12 +824,30 @@ export function PruebaSimulada() {
 
       router.push("/dashboard/resultados");
     },
-    [tiempoRestante, router]
+    [tiempoRestante, router, salirDePantallaCompleta]
   );
+
+  const abandonarPrueba = useCallback(() => {
+    setIsSubmittingOrFinishing(true);
+    setIsExamActive(false);
+    setHasExamStarted(false);
+    setShowExitConfirm(false);
+    setConfirmFinish(false);
+    setRespuestas({});
+    setPreguntaActual(0);
+    setTiempoRestante(TIEMPO_TOTAL);
+    setTiempoAgotado(false);
+
+    // Si la salida fue disparada por un intento de navegación, se reutiliza esa acción; de lo contrario se vuelve al dashboard.
+    const navigate = pendingNavigationAction.current ?? (() => router.push("/dashboard"));
+    pendingNavigationAction.current = null;
+    salirDePantallaCompleta();
+    navigate();
+  }, [router, salirDePantallaCompleta]);
 
   // ─── Timer en vivo ───────────────────────────────────────────────────────────
   useEffect(() => {
-    if (tiempoAgotado) return;
+    if (tiempoAgotado || !isExamActive || isSubmittingOrFinishing) return;
     const intervalo = setInterval(() => {
       setTiempoRestante((prev) => {
         if (prev <= 1) {
@@ -695,7 +860,7 @@ export function PruebaSimulada() {
       });
     }, 1000);
     return () => clearInterval(intervalo);
-  }, [tiempoAgotado, finalizarPrueba, respuestas]);
+  }, [tiempoAgotado, finalizarPrueba, respuestas, isExamActive, isSubmittingOrFinishing]);
 
   // ─── Formatear tiempo ────────────────────────────────────────────────────────
   const formatearTiempo = (segundos: number) => {
@@ -725,6 +890,7 @@ export function PruebaSimulada() {
   };
 
   const handleSiguiente = () => {
+    if (isSubmittingOrFinishing) return;
     if (preguntaActual < preguntas.length - 1) {
       setPreguntaActual(preguntaActual + 1);
     } else {
@@ -733,10 +899,124 @@ export function PruebaSimulada() {
   };
 
   const handleAnterior = () => {
+    if (isSubmittingOrFinishing) return;
     if (preguntaActual > 0) {
       setPreguntaActual(preguntaActual - 1);
     }
   };
+
+  const handleIntentarSalir = () => {
+    pendingNavigationAction.current = () => router.push("/dashboard");
+    setConfirmFinish(false);
+    setShowExitConfirm(true);
+  };
+
+  if (cancelledByFullscreen) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-red-50 via-white to-orange-50 px-6 py-10">
+        <div className="mx-auto flex min-h-[calc(100vh-5rem)] max-w-xl items-center justify-center">
+          <Card className="w-full border-red-200 shadow-xl">
+            <CardContent className="pt-8 text-center">
+              <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-red-100">
+                <XCircle className="h-9 w-9 text-red-600" />
+              </div>
+              <h1 className="mb-3 text-2xl font-bold text-gray-900">
+                Intento anulado
+              </h1>
+              <p className="mb-6 text-sm leading-6 text-gray-600">
+                La prueba se cerró porque saliste de la pantalla completa o cambiaste de ventana. Para proteger la integridad del simulacro, este intento no se guarda.
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Button
+                  variant="outline"
+                  className="border-gray-300"
+                  onClick={() => router.push("/dashboard")}
+                >
+                  Volver al dashboard
+                </Button>
+                <Button
+                  className="bg-gradient-to-r from-blue-600 to-blue-700 text-white hover:from-blue-700 hover:to-blue-800"
+                  onClick={() => {
+                    setCancelledByFullscreen(false);
+                    setIsSubmittingOrFinishing(false);
+                  }}
+                >
+                  Iniciar nuevo intento
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+    );
+  }
+
+  if (!hasExamStarted) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-green-50 px-6 py-10">
+        <div className="mx-auto flex min-h-[calc(100vh-5rem)] max-w-3xl items-center justify-center">
+          <Card className="w-full border-blue-100 shadow-xl">
+            <CardContent className="pt-8">
+              <div className="mb-6 flex items-start gap-4">
+                <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-blue-100">
+                  <ShieldCheck className="h-8 w-8 text-blue-700" />
+                </div>
+                <div>
+                  <p className="text-sm font-semibold uppercase tracking-wide text-blue-700">
+                    Modo de prueba segura
+                  </p>
+                  <h1 className="mt-1 text-2xl font-bold text-gray-900">
+                    Antes de iniciar, activa pantalla completa
+                  </h1>
+                  <p className="mt-2 text-sm leading-6 text-gray-600">
+                    Durante el simulacro no debes salir de pantalla completa, cambiar de pestaña ni cambiar de ventana. Si lo haces, el intento se anulará automáticamente.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid gap-3 rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm text-gray-700 sm:grid-cols-3">
+                <div>
+                  <p className="font-bold text-gray-900">{preguntas.length}</p>
+                  <p>preguntas</p>
+                </div>
+                <div>
+                  <p className="font-bold text-gray-900">120 min</p>
+                  <p>tiempo límite</p>
+                </div>
+                <div>
+                  <p className="font-bold text-gray-900">Intento único</p>
+                  <p>se anula si sales</p>
+                </div>
+              </div>
+
+              {fullscreenError && (
+                <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+                  {fullscreenError}
+                </div>
+              )}
+
+              <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+                <Button
+                  variant="outline"
+                  className="border-gray-300"
+                  onClick={() => router.push("/dashboard")}
+                >
+                  Volver al dashboard
+                </Button>
+                <Button
+                  onClick={iniciarPruebaEnPantallaCompleta}
+                  className="bg-gradient-to-r from-blue-600 to-blue-700 text-white hover:from-blue-700 hover:to-blue-800"
+                >
+                  <Maximize2 className="mr-2 h-4 w-4" />
+                  Iniciar en pantalla completa
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+    );
+  }
 
   // ─── Modal de confirmación para finalizar anticipado ─────────────────────────
   if (confirmFinish) {
@@ -763,14 +1043,56 @@ export function PruebaSimulada() {
               onClick={() => setConfirmFinish(false)}
               variant="outline"
               className="border-gray-300"
+              disabled={isSubmittingOrFinishing}
             >
               Continuar
             </Button>
             <Button
               onClick={() => finalizarPrueba(respuestas)}
               className="bg-gradient-to-r from-red-500 to-red-600 hover:from-red-600 hover:to-red-700 text-white"
+              disabled={isSubmittingOrFinishing}
             >
               Sí, finalizar
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (showExitConfirm) {
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+        <div className="mx-4 w-full max-w-md rounded-2xl bg-white p-8 shadow-2xl">
+          <div className="mb-6 text-center">
+            <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-red-100">
+              <LogOut className="h-8 w-8 text-red-600" />
+            </div>
+            <h2 className="mb-2 text-xl font-bold text-gray-900">
+              ¿Abandonar la prueba?
+            </h2>
+            <p className="text-sm text-gray-600">
+              Si sales ahora, perderás el progreso de esta prueba y se anulará el intento actual.
+            </p>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Button
+              onClick={() => {
+                pendingNavigationAction.current = null;
+                setShowExitConfirm(false);
+              }}
+              variant="outline"
+              className="border-gray-300"
+              disabled={isSubmittingOrFinishing}
+            >
+              Seguir en la prueba
+            </Button>
+            <Button
+              onClick={abandonarPrueba}
+              className="bg-gradient-to-r from-red-500 to-red-600 text-white hover:from-red-600 hover:to-red-700"
+              disabled={isSubmittingOrFinishing}
+            >
+              Sí, abandonar
             </Button>
           </div>
         </div>
@@ -782,7 +1104,7 @@ export function PruebaSimulada() {
     <div className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-green-50">
       {/* Header */}
       <header className="bg-white border-b border-gray-200 sticky top-0 z-10 shadow-sm">
-        <div className="max-w-5xl mx-auto px-6 py-4">
+        <div className="max-w-6xl mx-auto px-6 py-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="bg-gradient-to-br from-blue-600 to-blue-700 p-2 rounded-xl">
@@ -812,29 +1134,8 @@ export function PruebaSimulada() {
         </div>
       </header>
 
-      {/* Progress Bar */}
-      <div className="bg-white border-b border-gray-200">
-        <div className="max-w-5xl mx-auto px-6 py-4">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-medium text-gray-700">
-              Pregunta {preguntaActual + 1} de {preguntas.length}
-            </span>
-            <div className="flex items-center gap-4">
-              <span className="text-sm text-gray-500">
-                <CheckCircle2 className="inline w-4 h-4 text-green-500 mr-1" />
-                {respondidas} respondidas
-              </span>
-              <span className="text-sm font-medium text-blue-600">
-                {Math.round(progreso)}% completado
-              </span>
-            </div>
-          </div>
-          <Progress value={progreso} className="h-2" />
-        </div>
-      </div>
-
       {/* Main Content */}
-      <main className="max-w-5xl mx-auto px-6 py-8">
+      <main className="max-w-6xl mx-auto px-6 py-8">
         <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
           {/* Pregunta Principal */}
           <div className="lg:col-span-3">
@@ -896,7 +1197,7 @@ export function PruebaSimulada() {
                 <div className="flex justify-between items-center mt-8 pt-6 border-t border-gray-200">
                   <Button
                     onClick={handleAnterior}
-                    disabled={preguntaActual === 0}
+                    disabled={preguntaActual === 0 || isSubmittingOrFinishing}
                     variant="outline"
                     className="border-gray-300"
                   >
@@ -906,7 +1207,7 @@ export function PruebaSimulada() {
 
                   <Button
                     onClick={handleSiguiente}
-                    disabled={!respuestas[pregunta.id]}
+                    disabled={!respuestas[pregunta.id] || isSubmittingOrFinishing}
                     className="bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white"
                   >
                     {preguntaActual === preguntas.length - 1
@@ -920,89 +1221,128 @@ export function PruebaSimulada() {
           </div>
 
           {/* Sidebar */}
-          <div className="space-y-6">
-            {/* Mapa de Preguntas */}
-            <Card className="shadow-lg border-gray-200">
-              <CardContent className="pt-6">
-                <h3 className="font-bold text-gray-900 mb-4">Navegación</h3>
-                <div className="grid grid-cols-4 gap-2">
-                  {preguntas.map((p, index) => (
-                    <button
-                      key={p.id}
-                      onClick={() => setPreguntaActual(index)}
-                      className={`w-10 h-10 rounded-lg font-semibold text-sm transition-all ${index === preguntaActual
-                          ? "bg-blue-600 text-white shadow-md scale-110"
-                          : respuestas[p.id]
-                            ? "bg-green-100 text-green-700 border border-green-300"
-                            : "bg-gray-100 text-gray-700 border border-gray-300"
-                        }`}
-                    >
-                      {p.numero}
-                    </button>
-                  ))}
-                </div>
-                <div className="mt-4 pt-4 border-t space-y-2">
-                  <div className="flex items-center gap-2 text-sm">
-                    <div className="w-4 h-4 bg-green-100 border border-green-300 rounded" />
-                    <span className="text-gray-600">Respondida</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-sm">
-                    <div className="w-4 h-4 bg-gray-100 border border-gray-300 rounded" />
-                    <span className="text-gray-600">Sin responder</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-sm">
-                    <div className="w-4 h-4 bg-blue-600 rounded" />
-                    <span className="text-gray-600">Actual</span>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-
-            {/* Progreso rápido */}
-            <Card className="shadow-lg border-blue-200 bg-blue-50">
-              <CardContent className="pt-6">
-                <div className="text-center">
-                  <p className="text-blue-600 text-sm font-medium mb-1">
-                    Progreso
-                  </p>
-                  <p className="text-3xl font-bold text-blue-700">
-                    {respondidas}{" "}
-                    <span className="text-lg text-blue-400">
-                      / {preguntas.length}
-                    </span>
-                  </p>
-                </div>
-              </CardContent>
-            </Card>
-
-            {/* Consejos */}
-            <Card className="shadow-lg border-gray-200">
-              <CardContent className="pt-6">
-                <div className="flex items-start gap-3">
-                  <AlertCircle className="w-5 h-5 text-blue-600 flex-shrink-0 mt-0.5" />
+          <div className="space-y-4 self-start lg:sticky lg:top-6">
+            <Card className="border-gray-200 shadow-md">
+              <CardContent className="pt-5">
+                <div className="mb-4 flex items-start justify-between gap-3">
                   <div>
-                    <h4 className="font-semibold text-blue-900 mb-2">
-                      Consejos
-                    </h4>
-                    <ul className="text-sm text-blue-800 space-y-1">
-                      <li>• Lee cuidadosamente cada pregunta</li>
-                      <li>• Gestiona bien tu tiempo</li>
-                      <li>• Puedes volver a preguntas anteriores</li>
-                    </ul>
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+                      Control de prueba
+                    </p>
+                    <p className="mt-1 text-3xl font-bold text-gray-900">
+                      {respondidas}
+                      <span className="ml-1 text-lg font-medium text-gray-400">/ {preguntas.length}</span>
+                    </p>
+                    <p className="mt-1 text-xs text-gray-500">{restantes} pendientes</p>
+                  </div>
+                  <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-right">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-blue-600">Actual</p>
+                    <p className="text-sm font-bold text-blue-700">{pregunta.numero}</p>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs text-gray-500">
+                    <span>Progreso total</span>
+                    <span className="font-semibold text-gray-700">{Math.round(progreso)}%</span>
+                  </div>
+                  <Progress value={progreso} className="h-2" />
+                </div>
+
+                <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3.5">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="mt-0.5 h-4.5 w-4.5 shrink-0 text-amber-600" />
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wide text-amber-700">Consejo</p>
+                      <p className="mt-1 text-sm leading-5 text-amber-800">{consejoRapido}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-4 grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded-lg border border-gray-200 bg-gray-50 px-2 py-2">
+                    <p className="text-base font-bold text-gray-900">{respondidas}</p>
+                    <p className="text-[11px] text-gray-500">Respondidas</p>
+                  </div>
+                  <div className="rounded-lg border border-gray-200 bg-gray-50 px-2 py-2">
+                    <p className="text-base font-bold text-gray-900">{restantes}</p>
+                    <p className="text-[11px] text-gray-500">Pendientes</p>
+                  </div>
+                  <div className="rounded-lg border border-gray-200 bg-gray-50 px-2 py-2">
+                    <p className="text-base font-bold text-gray-900">{pregunta.numero}</p>
+                    <p className="text-[11px] text-gray-500">Actual</p>
+                  </div>
+                </div>
+
+                <Button
+                  onClick={() => setConfirmFinish(true)}
+                  variant="outline"
+                  className="mt-4 w-full border-red-300 text-red-600 hover:bg-red-50"
+                  disabled={isSubmittingOrFinishing}
+                >
+                  <Flag className="w-4 h-4 mr-2" />
+                  Finalizar Prueba
+                </Button>
+
+                <Button
+                  onClick={handleIntentarSalir}
+                  variant="outline"
+                  className="mt-2 w-full border-gray-300 text-gray-700 hover:bg-gray-50"
+                  disabled={isSubmittingOrFinishing}
+                >
+                  <LogOut className="w-4 h-4 mr-2" />
+                  Salir y anular
+                </Button>
+              </CardContent>
+            </Card>
+
+            <Card className="border-gray-200 shadow-md">
+              <CardContent className="pt-5">
+                <div className="mb-3 flex items-center justify-between gap-3">
+                  <h3 className="font-bold text-gray-900">Navegación</h3>
+                  <span className="rounded-full border border-gray-200 bg-gray-50 px-2.5 py-1 text-[11px] font-semibold text-gray-600">
+                    {preguntas.length} preguntas
+                  </span>
+                </div>
+                <p className="mb-3 text-xs text-gray-500">
+                  Salta entre preguntas sin perder tu progreso.
+                </p>
+
+                <div className="max-h-[300px] overflow-y-auto pr-1">
+                  <div className="grid grid-cols-5 gap-2">
+                    {preguntas.map((p, index) => (
+                      <button
+                        key={p.id}
+                        onClick={() => setPreguntaActual(index)}
+                        className={`h-10 rounded-lg text-sm font-semibold transition-all ${index === preguntaActual
+                            ? "border border-blue-600 bg-blue-600 text-white shadow-sm"
+                            : respuestas[p.id]
+                              ? "border border-green-300 bg-green-100 text-green-700 hover:bg-green-200"
+                              : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-100"
+                          }`}
+                      >
+                        {p.numero}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="mt-4 border-t pt-3 text-xs text-gray-600">
+                  <div className="mb-1 flex items-center gap-2">
+                    <span className="h-3 w-3 rounded bg-blue-600" />
+                    Actual
+                  </div>
+                  <div className="mb-1 flex items-center gap-2">
+                    <span className="h-3 w-3 rounded border border-green-300 bg-green-100" />
+                    Respondida
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="h-3 w-3 rounded border border-gray-300 bg-white" />
+                    Sin responder
                   </div>
                 </div>
               </CardContent>
             </Card>
-
-            {/* Finalizar */}
-            <Button
-              onClick={() => setConfirmFinish(true)}
-              variant="outline"
-              className="w-full border-red-300 text-red-600 hover:bg-red-50"
-            >
-              <Flag className="w-4 h-4 mr-2" />
-              Finalizar Prueba
-            </Button>
           </div>
         </div>
       </main>
